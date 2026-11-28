@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 from typing import Any
 
@@ -179,6 +180,41 @@ EXAMPLE_NO_SOLUTION: dict[str, Any] = {
     ],
 }
 
+# --------------------------------------------------------------------------- #
+# 示例 4：同一费率用 JSON 数字提交（边界小数，不能退化成 5 / 10）
+# --------------------------------------------------------------------------- #
+
+# 与示例 2 相同的图，但把目标费率抬到“刚好高一点点”，并让找零只够 1350 聪
+# 手续费，从而暴露“数字被 float 解析后退化”的错报：
+#   - 正确（字符串或精确数字）5.0000000000000001 -> 找零方案需 1351 聪 > 上限
+#     1350，必须补资（1551 聪）；
+#   - 若 JSON 数字被 float 解析成 5.0 -> 1350 聪，误报“只花找零即可”。
+# 在 /docs 里把 target_rate_sat_vb 的引号去掉改成数字再 Execute，结果应逐字段相同。
+EXAMPLE_NUMERIC_BOUNDARY: dict[str, Any] = copy.deepcopy(EXAMPLE_CHANGE_ONLY_OK)
+EXAMPLE_NUMERIC_BOUNDARY["target_rate_sat_vb"] = "5.0000000000000001"
+EXAMPLE_NUMERIC_BOUNDARY["change_min_sats"] = 3650  # 5000 - 3650 = 最多 1350 聪手续费
+EXAMPLE_NUMERIC_BOUNDARY["funding_utxos"] = [
+    {
+        "txid": txid("ex4-numeric-funding"),
+        "vout": 0,
+        "amount_sats": 2000,
+        "child_vsize": 150,
+        "label": "F 补资 UTXO（数字边界演示）",
+        "source_note": "已确认交易（合成来源）",
+        "confirmations": 6,
+    }
+]
+
+
+# --------------------------------------------------------------------------- #
+# 示例 5：目标费率高到所有组合都付不起（应返回 200 / infeasible，而非 500）
+# --------------------------------------------------------------------------- #
+
+# 这里故意写成 JSON 数字（int 10^30），OpenAPI 里显示为不带引号的十进制；
+# 与字符串 "1e30"、数字 1e30 的返回完全一致。
+EXAMPLE_TARGET_TOO_HIGH: dict[str, Any] = copy.deepcopy(EXAMPLE_FUNDING_NEEDED)
+EXAMPLE_TARGET_TOO_HIGH["target_rate_sat_vb"] = 10**30
+
 BODY_EXAMPLES: dict[str, dict[str, Any]] = {
     "1_funding_needed": {
         "summary": "① 默认演示：找零不够 → 加一个补资 UTXO（DAG 含共用祖先）",
@@ -197,5 +233,23 @@ BODY_EXAMPLES: dict[str, dict[str, Any]] = {
         "summary": "③ 无解：明确给出每个组合的缺口",
         "description": "找零被下限锁死，小额补资也无法补足费率。",
         "value": EXAMPLE_NO_SOLUTION,
+    },
+    "4_numeric_boundary": {
+        "summary": "④ 边界小数：JSON 数字 5.0000000000000001 与同值字符串结果一致",
+        "description": (
+            "目标费率只比 5 高一点点，最小手续费应为 1351 聪而不是 1350。"
+            "把 target_rate_sat_vb 改成不带引号的数字 5.0000000000000001 "
+            "重试，结果与字符串写法逐字节一致；改成 1e1 / \"1e1\" 也等价于 10。"
+        ),
+        "value": EXAMPLE_NUMERIC_BOUNDARY,
+    },
+    "5_target_too_high": {
+        "summary": "⑤ 目标极高：所有组合都付不起时仍返回 200 与逐项缺口",
+        "description": (
+            "目标 1e30 sat/vB（科学计数法字符串，也可写成 JSON 数字 1e30）。"
+            "返回 feasible=false、status=infeasible，每个组合给出整数聪缺口，"
+            "最吃紧局面同时带精确费率与最多 6 位小数近似值。"
+        ),
+        "value": EXAMPLE_TARGET_TOO_HIGH,
     },
 }

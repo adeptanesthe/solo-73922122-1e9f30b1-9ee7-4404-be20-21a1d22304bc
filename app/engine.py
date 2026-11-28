@@ -235,17 +235,51 @@ def build_graph(req: QuoteRequest) -> Graph:
 
 
 def target_to_fraction(target: Decimal) -> Fraction:
-    return Fraction(str(target))
+    # Decimal -> Fraction 直接取十进制原值，不经过 str / float。
+    return Fraction(target)
 
 
-def rate_display(rate: Fraction, digits: int = 6) -> str:
-    """仅用于展示的十进制近似（判定一律用精确 Fraction）。"""
-    value = Decimal(rate.numerator) / Decimal(rate.denominator)
-    quantum = Decimal(1).scaleb(-digits)
-    text = format(value.quantize(quantum), "f")
+def target_display(target: Decimal) -> str:
+    """目标费率的规范展示：去掉无意义的尾零，再写普通十进制（支持 1E+30）。
+
+    不用 Decimal.normalize()：它会受默认 28 位上下文精度影响，
+    把超长十进制原值四舍五入。这里只做字符串层面的去尾零，原值不变。
+    """
+    text = format(target, "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text or "0"
+
+
+def _round_half_even_scaled(value: Fraction, digits: int) -> int:
+    """把 Fraction 四舍六入五成双到 value * 10**digits，返回整数。"""
+    scale = 10**digits
+    numerator = value.numerator * scale
+    quotient, remainder = divmod(numerator, value.denominator)
+    twice = 2 * remainder
+    if twice > value.denominator or (
+        twice == value.denominator and quotient % 2 == 1
+    ):
+        quotient += 1
+    return quotient
+
+
+def rate_display(rate: Fraction, digits: int = 6) -> str:
+    """仅用于展示的十进制近似（判定一律用精确 Fraction）。
+
+    用整数缩放 + 四舍六入五成双实现，避免 Decimal.quantize 在极大数值
+    （例如目标费率 1e30 导致的手续费）上抛 InvalidOperation。
+    """
+    if rate.denominator == 1:
+        return str(rate.numerator)
+    sign = "-" if rate < 0 else ""
+    scaled = _round_half_even_scaled(abs(rate), digits)
+    scale = 10**digits
+    whole, frac = divmod(scaled, scale)
+    if frac == 0:
+        return f"{sign}{whole}"
+    frac_text = f"{frac:0{digits}d}".rstrip("0")
+    return f"{sign}{whole}.{frac_text}"
 
 
 def own_rate(tx: UnconfirmedTxIn) -> str:
@@ -562,7 +596,9 @@ def build_option_specs(req: QuoteRequest) -> list[OptionSpec]:
 def calculate_quote(req: QuoteRequest) -> QuoteResponse:
     graph = build_graph(req)
     target = target_to_fraction(req.target_rate_sat_vb)
-    target_text = format(req.target_rate_sat_vb, "f")
+    # 规范化目标文本：数字 10.0、字符串 "10.000"、数字 1e30 都映射为同一写法，
+    # 保证“同一费率”无论以哪种 JSON 形式提交，返回内容完全一致。
+    target_text = target_display(req.target_rate_sat_vb)
     specs = build_option_specs(req)
 
     payment = graph.txs[graph.payment_id]
@@ -607,7 +643,8 @@ def calculate_quote(req: QuoteRequest) -> QuoteResponse:
         status = "infeasible"
         lines = "；".join(
             f"{opt.option_id} 至少需 {opt.required_fee_sats} 聪、"
-            f"规则上限 {opt.max_fee_under_change_rule_sats} 聪"
+            f"规则上限 {opt.max_fee_under_change_rule_sats} 聪、"
+            f"缺口 {opt.shortfall_sats} 聪"
             for opt in options
         )
         summary = (

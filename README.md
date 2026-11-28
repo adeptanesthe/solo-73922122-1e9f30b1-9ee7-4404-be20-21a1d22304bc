@@ -20,13 +20,21 @@ docker compose up --build
 - 健康检查：<http://localhost:8000/healthz>
 - 合成数据一键结果：<http://localhost:8000/api/demo>
 
-在 `/docs` 打开 `POST /api/cpfp/quote` → **Try it out**，请求体已内置 3 个可在
+在 `/docs` 打开 `POST /api/cpfp/quote` → **Try it out**，请求体已内置 5 个可在
 **Examples** 下拉切换的合成示例，直接 **Execute** 即可看到报价：
 
 1. **默认：找零不够 → 加一个补资 UTXO**。DAG 含共用祖先，最吃紧时高费祖先 A2
    及其依赖 A1 已确认；中选 `F1` 补资组合，子交易费 **5380 聪**。
 2. **只花付款找零即可**：最低 **1350 聪**，最吃紧的是初始状态（无祖先确认）。
 3. **无解**：找零被下限锁死、补资太小，返回 `feasible=false` 与每个组合的缺口。
+4. **边界小数（数字 / 字符串同值同结果）**：目标 `5.0000000000000001`，找零方案
+   需 **1351 聪**、规则上限只有 1350 聪，必须补资（1551 聪）。把
+   `target_rate_sat_vb` 的引号去掉改成 JSON 数字 `5.0000000000000001` 再
+   Execute，结果逐字段相同；若解析退化成 `5.0` 会误报“只花找零 1350 聪即可”。
+   同一示例里把目标改成 `1e1` / `"1e1"` 也与 `10` / `"10"` 完全一致。
+5. **目标极高**：目标 `10^30` sat/vB（示例里就是不带引号的 JSON 数字），所有组合
+   都付不起。应返回 **HTTP 200**、`status="infeasible"`、每个组合的整数聪缺口，
+   以及最吃紧局面的精确费率与最多 6 位小数近似值——不再是 500。
 
 > 端口冲突时把 `docker-compose.yml` 中的 `"8000:8000"` 改成例如 `"18000:8000"`。
 
@@ -49,7 +57,23 @@ python -m pytest tests -q
 
 ## 3. 请求长什么样
 
-所有金额都是**整数聪**；`target_rate_sat_vb` 支持小数字符串（如 `"10.5"`，精确解析）。
+所有金额都是**整数聪**。
+
+`target_rate_sat_vb` 支持**整数、小数与科学计数法**，可以写成 JSON 字符串，
+也可以写成 JSON 数字；两者都按**十进制原值**精确计算，同一费率必然得到相同的
+最低手续费、可行组合与最吃紧局面：
+
+| 写法 | 解析结果 |
+| --- | --- |
+| `10` / `"10"` / `10.0` / `"10.000"` / `1e1` / `"1.0e1"` | 10 |
+| `5.0000000000000001` / `"5.0000000000000001"` | 精确到末位 1，不退化成 5 |
+| `1e30` / `"1e30"` / `1000000000000000000000000000000` | 10³⁰ |
+
+> 为什么以前会差一聪：Web 框架默认用 Python `float` 解析 JSON 数字，
+> `5.0000000000000001` 会先变成 `5.0`，于是 `ceil(target·vSize − fee)` 少进一位。
+> 服务现在用 `parse_float=Decimal` 读取请求体，`Decimal` 直接转 `Fraction`，
+> 全程不经过二进制浮点。允许范围是 `0 < 费率 <= 1e4000`；超出范围、`NaN`、
+> `Infinity`、非正数都返回 **422** 而不是 500。请求体上限 256 KiB。
 
 ```jsonc
 {
@@ -135,16 +159,24 @@ required_fee_k = max(0, ceil(target·(v_k + V_U) − F_U − min_S g(S)))
 ## 5. 响应怎么读
 
 - `feasible` / `status`：总体是否有解（无解时 HTTP 仍是 `200`，属于正常报价结果）。
-- `summary_zh`：一句话中文结论。
+  目标费率高到所有组合都付不起时同样走这条路径，不会报 500。
+- `summary_zh`：一句话中文结论；无解时逐组合列出“至少需 / 规则上限 / 缺口（聪）”。
 - `selected.child_inputs`：中选子交易的输入（outpoint、角色、金额、标签）。
 - `selected.child_fee_sats`：中选的最低子交易手续费。
 - `selected.change_output_sats`：扣费后唯一找零金额。
 - `selected.tightest_state.confirmed_ancestors`：最吃紧时**已确认的祖先**；
   `no_ancestor_confirmed=true` 表示初始未确认状态最吃紧（列表为空）。
-- `options[]`：每个组合的 `required_fee_sats`、规则上限、`shortfall_sats`、
-  不可行原因码 / 中文说明，以及各自的最吃紧局面。
+- `options[]`：每个组合的 `required_fee_sats`（整数聪）、`max_fee_under_change_rule_sats`、
+  `shortfall_sats`（= `required_fee_sats − max_fee`，精确整数聪）、不可行原因码 /
+  中文说明，以及各自的最吃紧局面。极紧时这些数值可能非常长，但仍是精确整数。
+- `options[].tightest_state`：
+  - `effective_rate_exact`：精确分数形式（如 `10`、`3551/710`），不丢精度；
+  - `effective_rate_sat_vb`：同一费率的十进制约值，最多 **6 位小数**
+    （四舍六入五成双，整数则不带小数点）；
+  - `meets_target`：按精确值比较，不用近似值判定。
 - 输入本身不合法（环、缺失依赖、txid 对不上、超数量等）返回 **422** 与
-  `{"error": {"code", "message_zh", ...}}`。
+  `{"error": {"code", "message_zh", ...}}`；schema 校验失败（含目标费率超范围 /
+  非有限值）返回 422 与 `{"detail": [...]}`，不会出现 500。
 
 ---
 
@@ -155,7 +187,7 @@ app/
   main.py        # FastAPI 路由、/docs 示例、异常处理
   models.py      # Pydantic 请求/响应模型与校验
   engine.py      # DAG、闭包枚举、精确费率与选优
-  synthetic.py   # 3 组合成演示数据与 Swagger examples
+  synthetic.py   # 5 组合成演示数据与 Swagger examples
 tests/
   test_engine.py # 手算值 + 独立穷举最小性 oracle + 40 个随机 DAG + 校验
   test_api.py    # /docs、OpenAPI 示例、HTTP 报价与错误码
@@ -166,28 +198,49 @@ requirements.txt
 
 ## 7. 已实测的结果
 
-在交付环境用 Python 3.11 venv 安装 `fastapi==0.165.0` / `uvicorn==0.54.0` 后：
+在交付环境用 Python 3.11 安装 `fastapi==0.165.0` / `uvicorn==0.54.0` 后：
 
-- `pytest tests -q`：**62 passed**。
-  - 三个合成示例的手算数值逐一断言（5380 / 1350 / 无解缺口等）；
+- `pytest tests -q`：**72 passed**（修复前基线 62 passed，本次新增 10 个回归测试）。
+  - 三个原有合成示例的手算数值逐一断言（5380 / 1350 / 无解缺口等）；
   - 独立 `itertools` 穷举 oracle 校验“所有合法集合达标”且“手续费减 1 即失守”，
     覆盖 3 个示例与 40 个随机 DAG；
   - 16 笔 + 8 UTXO 上限可接受，17 笔 / 9 UTXO 被拒；环、缺失依赖、付款不存在、
-    找零 outpoint 不符、重复 outpoint 均返回对应错误码。
-- 真实 `uvicorn` 启动后用 `curl` 试跑：
-  - `GET /healthz` → 200；`GET /` → 307 到 `/docs`；`GET /docs` → 200；
-  - 三个示例 `POST /api/cpfp/quote` → 200，结论与手算一致；
-  - 环 → 422 `dependency_cycle`；9 个补资 → 422 `too_long`；
-  - `GET /api/demo` → 200。
+    找零 outpoint 不符、重复 outpoint 均返回对应错误码；
+  - 新增：边界小数 `5.0000000000000001` 用数字与字符串提交返回逐字段相同的 JSON，
+    且找零组合要求 1351 聪（不是 1350），缺口 1 聪；
+  - 新增：`10` / `"10.00"` / `1e1` / `"1.0e1"` / `0.1e2` / `1e30` / `"1e30"` /
+    `1.5e-3` 等 7 组“同值不同写法”逐字节一致，目标费率展示统一为规范十进制；
+  - 新增：`1e30` 目标下 HTTP 200 / `infeasible`，4 个组合逐一给出整数缺口，
+    最吃紧局面 `effective_rate_exact` 与 `effective_rate_sat_vb` 均为 10³⁰；
+  - 新增：`1e4001` / `1e5000` / `1e100000` 超范围目标、`NaN` / `±Infinity`、
+    0 / 负数全部 422，不再 500；
+  - 新增：/docs 下拉里全部 5 个示例逐一点“Execute”等价的 POST 均 200，
+    且每个最吃紧局面的近似费率小数位不超过 6 位。
+- 真实 `uvicorn`（127.0.0.1:18099）启动后用 HTTP 实际试跑：
+  - 数字 `5.0000000000000001` 与字符串同结果：`change_only` 需 1351 / 上限 1350 /
+    缺口 1 聪，中选补资方案 1551 聪；若只写 `5` 则报 1350 聪（对照实验，证明差异来自
+    精度而非图结构）；
+  - `1e30` → 200 `infeasible`，4 个组合缺口分别为 1.109…99e33、1.147…99e33、
+    1.147…99e33、1.204…99e33 聪，费率精确值/近似值一致；
+  - `1e5000` → 422（`less_than_equal`），响应体正常 JSON；
+  - `GET /healthz` → 200；`GET /docs` → 200；OpenAPI 中 5 个 examples 全部存在，
+    且 `4_numeric_boundary` / `5_target_too_high` 的请求体按原样可被接口执行成功；
+  - `GET /` → 307 到 `/docs`；`GET /api/demo` → 200；环 → 422 `dependency_cycle`。
+- 差分模糊：120 组随机小数 + 60 组随机科学计数法目标，数字与字符串两种写法
+  的完整响应 0 处不一致。
 - 性能：最坏宽 DAG（15 个互不依赖祖先，32768 个合法集合 × 9 组合）整单报价
-  约 **0.3 秒**（本机 venv，含模型校验的循环均值）；普通请求毫秒级。
+  约 **0.29 秒**（本机 venv，含模型校验）；普通请求毫秒级。
 - `docker-compose.yml` 已通过 YAML 解析检查。
 
 ## 8. 边界与待完成事项
 
-- 本交付沙箱**没有 Docker CLI / daemon**，因此 `docker compose up --build`
-  未能在此实际执行；镜像构建步骤仅由“同版本依赖在 venv 中安装并跑通 +
+- **本交付沙箱没有 Docker CLI / daemon**，因此 `docker compose up --build`
+  未能在本次修复中实际执行；镜像构建步骤仅由“同版本依赖在 venv 中安装并跑通 +
   Dockerfile 为标准 python:3.11-slim 流程”间接保证，需在有 Docker 的环境做首次构建确认。
+- `target_rate_sat_vb` 允许上限 **1e4000**（配合 256 KiB 请求体上限）：这是刻意保留的
+  输入约束，用来防止单个请求返回数万位的缺口数字；超出即 422。服务自身已放宽
+  Python 的整数转字符串位数限制，因此**所有通过校验的请求**都能按原格式返回精确
+  整数，不会再出现这类 500。
 - 服务按需求保持**离线**：不验证 txid 是否真实上链、不查询 UTXO 状态 / 确认数 /
   实时费率，这些由调用方保证；`confirmations` 仅记录与提示。
 - 模型只输出报价与“一笔找零”的金额结构，**不构造 / 签名 / 广播原始交易**，

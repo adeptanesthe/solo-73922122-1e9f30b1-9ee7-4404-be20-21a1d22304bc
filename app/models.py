@@ -65,7 +65,14 @@ class QuoteRequest(BaseModel):
     target_rate_sat_vb: Decimal = Field(
         ...,
         gt=0,
-        description="目标合计费率（聪/vB），支持小数。建议传字符串（如 \"10.5\"）以避免浮点误差",
+        le=Decimal("1e4000"),
+        description=(
+            "目标合计费率（聪/vB），支持整数、小数与科学计数法。"
+            "JSON 数字与字符串均按十进制原值精确计算（如数字 5.0000000000000001 "
+            "与字符串 \"5.0000000000000001\" 结果一致）。"
+            "允许范围 0 < 费率 <= 1e4000；更高属于明显的非现实输入，"
+            "且会让响应中的缺口数字长到失去可读性，故返回 422"
+        ),
     )
     payment_txid: str = Field(
         ..., pattern=TXID_PATTERN, description="仍未确认、需要被 CPFP 提速的那笔付款交易 txid"
@@ -96,10 +103,11 @@ class QuoteRequest(BaseModel):
     @field_validator("target_rate_sat_vb", mode="before")
     @classmethod
     def _target_as_exact_decimal(cls, value: Any) -> Any:
-        # JSON 数字先被解析成 float；用最短往返表示还原调用方意图，
-        # 随后由 Decimal 精确解析，保证边界整数手续费不会差一聪。
+        # Python 的 float / json.loads 会丢失精度（5.0000000000000001 -> 5.0）。
+        # 模型仍接受 float（直接调用 model_validate 时），但 HTTP 层会用
+        # parse_float=Decimal 读取原始 JSON 字面量，保证数字与字符串同值同结果。
         if isinstance(value, float):
-            return repr(value)
+            return Decimal(repr(value))
         return value
 
 
